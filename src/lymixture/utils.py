@@ -7,6 +7,8 @@ import numpy as np
 import pandas as pd
 from scipy.special import factorial, softmax
 
+from collections.abc import Mapping, Sequence
+
 warnings.filterwarnings("ignore", category=pd.errors.PerformanceWarning)
 logger = logging.getLogger(__name__)
 
@@ -155,3 +157,174 @@ def one_slice(idx: int) -> slice:
     [3]
     """
     return slice(idx, idx + 1)
+
+def parse_mixture_bounds(
+    bounds: Mapping[str, Mapping[int, Sequence[float]]],
+    *,
+    subgroups: Sequence[str],
+    components: Sequence[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert named bounds to arrays ordered as components x subgroups.
+    Input is expected to be a dictionary of dictionaries, where the outer keys are subgroup names.
+    Example: {
+    "C01": {
+        1: [0.8, 1.0],
+    }}
+    """
+    lower = np.zeros((len(components), len(subgroups)), dtype=float)
+    upper = np.ones_like(lower)
+
+    subgroup_indices = {name: i for i, name in enumerate(subgroups)}
+    component_indices = {name: i for i, name in enumerate(components)}
+
+    for subgroup, component_bounds in bounds.items():
+        if subgroup not in subgroup_indices:
+            raise ValueError(f"Unknown subgroup: {subgroup!r}")
+
+        s = subgroup_indices[subgroup]
+
+        for component, pair in component_bounds.items():
+            if component not in component_indices:
+                raise ValueError(f"Unknown component: {component!r}")
+
+            pair = np.asarray(pair, dtype=float)
+
+            if pair.shape != (2,):
+                raise ValueError(
+                    f"Expected [lower, upper] for {subgroup!r}, "
+                    f"component {component!r}."
+                )
+
+            lo, hi = pair
+
+            if not np.all(np.isfinite(pair)) or not 0 <= lo <= hi <= 1:
+                raise ValueError(
+                    f"Invalid bounds for {subgroup!r}, "
+                    f"component {component!r}: {pair}."
+                )
+
+            m = component_indices[component]
+            lower[m, s], upper[m, s] = lo, hi
+
+    for subgroup, s in subgroup_indices.items():
+        if lower[:, s].sum() > 1 or upper[:, s].sum() < 1:
+            raise ValueError(
+                f"Infeasible mixture bounds for {subgroup!r}."
+            )
+
+    return lower, upper
+
+def bounded_weights(
+    p: np.ndarray, # These are the ordinary EM weights with bounds of [0,1]
+    lower: np.ndarray,
+    upper: np.ndarray,
+) -> np.ndarray:
+    """Maximize sum(p * log(w)) with bounds and sum(w) = 1."""
+    
+    #Some input checks
+    p = np.asarray(p, dtype=float)
+    lower = np.asarray(lower, dtype=float)
+    upper = np.asarray(upper, dtype=float)
+
+    if (
+        p.ndim != 1
+        or p.size == 0
+        or lower.shape != p.shape
+        or upper.shape != p.shape
+    ):
+        raise ValueError(
+            "Expected matching, nonempty one-dimensional arrays."
+        )
+
+    if (
+        not np.all(np.isfinite([p, lower, upper]))
+        or np.any(p < 0)
+        or np.any(lower < 0)
+        or np.any(upper > 1)
+        or np.any(lower > upper)
+        or lower.sum() > 1
+        or upper.sum() < 1
+    ):
+        raise ValueError("Invalid weights or infeasible mixture bounds.")
+
+    positive = p > 0
+    # A positive expected count forced to zero weight makes the objective
+    # -inf for every feasible weight vector. Reject this case.
+    if np.any(positive & (upper == 0)):
+        raise ValueError(
+            "Positive expected count has upper bound zero."
+        )
+
+    #Case where the lower and upper bounds are already normalized to sum to 1, we can return them directly
+    if lower.sum() == 1:
+        return lower.copy()
+
+    if upper.sum() == 1:
+        return upper.copy()
+
+    # Case 1: positive-count components can all reach their upper bounds. Note: this seems strange since zero counts absorb probability mass, which
+    # might seem counterintuitive, but it is a valid solution to the optimization problem. The remaining mass is distributed among the zero-count components.
+    # This does not happen if the boundary conditions are such that the positive-count components cannot reach their upper bounds, in which case we need to find a normalization multiplier.
+    w = np.where(positive, upper, lower)
+    remaining = 1 - w.sum()
+
+    if remaining >= 0:
+        if remaining > 0:
+            capacity = np.where(positive, 0.0, upper - lower)
+            w += remaining * capacity / capacity.sum()
+        return w
+
+    # Case 2: determine the normalization multiplier using breakpoints. This is the most common case
+    movable = positive & (lower < upper) # Some components are fixed to a specific value.
+    positive_lower = movable & (lower > 0) # we only need to check non zero lower bounds.
+
+    # Build sorted, unique breakpoints in eta. Between consecutive breakpoints,
+    # each component remains at its lower bound, at its upper bound, or free.
+    breaks = np.unique(np.r_[ # here we build the sorted list of multipliers that we will check to find the correct normalization multiplier. We only need to check the breakpoints where a component hits its lower or upper bound.
+        0.0,
+        p[movable] / upper[movable], # Compute eta through eta = p / w. This is the multiplier that would make the component hit its upper bound.
+        p[positive_lower] / lower[positive_lower], # Compute eta through eta = p / w. This is the multiplier that would make the component hit its lower bound.
+        np.inf,
+    ])
+    # Examine each interval of constant bound status.
+    for left, right in zip(breaks[:-1], breaks[1:]):
+        # Choose an interior point only to identify the bound configuration.
+        # For the final interval, choose a finite value greater than left.
+        eta = (
+            left + (right - left) / 2
+            if np.isfinite(right)
+            else max(1.0, 2 * left)
+        )
+        # Unclipped weights at the trial multiplier; these need not sum to one.
+        trial = p / eta
+        # Free components lie strictly between their bounds.
+        free = movable & (trial > lower) & (trial < upper)
+
+        # Assign the bounds to nonfree components. Zero-count components
+        # remain at their lower bounds; fixed components retain their value.
+        w = np.clip(trial, lower, upper)
+
+        # Probability mass that the free components must share:
+        # R = 1 - sum(lower-bound weights) - sum(upper-bound weights),
+        # with fixed components included exactly once.
+        remaining = 1 - w[~free].sum()
+
+        if not np.any(free):
+            # With no free components, the bound vector must already sum to one.
+            # Otherwise, continue to the next interval.
+            if np.isclose(w.sum(), 1, rtol=0, atol=1e-12):
+                return w
+
+        elif remaining > 0:
+            # Solve normalization analytically:
+            # sum(p[free] / eta) = remaining
+            # => eta = sum(p[free]) / remaining.
+            candidate = p[free].sum() / remaining
+            # Accept only if the calculated multiplier is consistent with
+            # this interval's bound configuration. Endpoints are allowed.
+            # Otherwise, continue to the next interval.
+            if left <= candidate <= right:
+                return np.clip(p / candidate, lower, upper)
+        # If free components exist but remaining <= 0, this configuration
+        # cannot provide positive weights for them; examine the next interval.
+    raise RuntimeError("Could not solve bounded mixture update.")

@@ -261,7 +261,7 @@ class LymphMixture(
     def normalize_mixture_coefs(self) -> None:
         """Normalize the mixture coefficients to sum to one."""
         if getattr(self, "_mixture_coefs", None) is not None:
-            self._mixture_coefs = normalize(self._mixture_coefs, axis=0)
+            self._mixture_coefs = normalize(self._mixture_coefs, axis=0, atol=0.0)
 
     def repeat_mixture_coefs(
         self,
@@ -550,7 +550,7 @@ class LymphMixture(
 
         if norm:
             # double transpose, because pandas has weird broadcasting behavior
-            resp_table = normalize(resp_table.T, axis=0).T
+            resp_table = normalize(resp_table.T, axis=0, atol=0.0).T
 
         idx = self.get_resp_indices(subgroup=subgroup, t_stage=t_stage)
         component = slice(None) if component is None else component

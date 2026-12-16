@@ -8,7 +8,7 @@ functions to compute the expectation and maximization steps of the `EM algorithm
 
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Sequence, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import current_process, Pool
 import copy
@@ -140,7 +140,7 @@ def expectation(
     if log:
         return utils.log_normalize(llhs.T, axis=0).T
 
-    return utils.normalize(llhs.T, axis=0).T
+    return utils.normalize(llhs.T, axis=0, atol=0).T
 
 
 def init_callback() -> Callable:
@@ -210,6 +210,9 @@ def maximization(
     log_resps: np.ndarray,
     parallelize: bool = True,
     method: str = "Powell",
+    mixture_bounds: Mapping[
+        str, Mapping[int, Sequence[float]]
+    ] | None = None,
 ) -> dict[str, float]:
     """Maximize ``model`` params given expectation of ``latent`` variables.
 
@@ -219,10 +222,34 @@ def maximization(
 
     .. _EM algorithm: https://en.wikipedia.org/wiki/Expectation%E2%80%93maximization_algorithm
     """
+    if mixture_bounds is not None:
+        coefs = model.get_mixture_coefs(norm=False)
+        lower, upper = utils.parse_mixture_bounds(
+            mixture_bounds,
+            subgroups=list(coefs.columns),
+            components=list(coefs.index),
+        )
     model.set_resps(np.exp(log_resps))
-    log_maxed_mix_coefs = model.infer_mixture_coefs(new_resps=log_resps, log=True)
-    log_maxed_mix_coefs = utils.log_normalize(log_maxed_mix_coefs, axis=0)
-    model.set_mixture_coefs(np.exp(log_maxed_mix_coefs))
+
+    # Calculate the ordinary, unconstrained EM weights.
+    log_weights = model.infer_mixture_coefs(
+        new_resps=log_resps,
+        log=True,
+    )
+    log_weights = utils.log_normalize(log_weights, axis=0)
+    weights = np.array(np.exp(log_weights), dtype=float, copy=True)
+
+    # Solve the bounded update separately for each subgroup.
+    if mixture_bounds is not None:
+        for s in range(weights.shape[1]):
+            weights[:, s] = utils.bounded_weights(
+                weights[:, s],
+                lower[:, s],
+                upper[:, s],
+            )
+
+    model.set_mixture_coefs(weights)
+    
     if model.shared_transmission or model.universal_p:
         current_params = list(model.get_params(as_dict=False, model_params_only=True))
         lb = np.zeros(shape=len(current_params))
